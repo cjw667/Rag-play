@@ -7,15 +7,16 @@ https://huggingface.co/learn/cookbook/zh-CN/rag_zephyr_langchain
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
-from typing import List
+from typing import List, Tuple
 
 import torch
-from langchain.chains import RunnablePassthrough
 from langchain_community.document_loaders.github import GitHubIssuesLoader
 from langchain_community.vectorstores import FAISS
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import PromptTemplate
+from langchain_core.runnables import RunnablePassthrough
 from langchain_huggingface import HuggingFaceEmbeddings, HuggingFacePipeline
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, pipeline
@@ -45,6 +46,15 @@ def load_issues(repo: str, access_token: str, issue_state: str) -> List:
     return loader.load()
 
 
+def get_github_token(cli_token: str | None) -> str:
+    return (
+        cli_token
+        or os.getenv("GITHUB_PERSONAL_TOKEN")
+        or os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")
+        or ""
+    )
+
+
 def build_retriever(docs: List, embedding_model: str, k: int):
     splitter = RecursiveCharacterTextSplitter(chunk_size=512, chunk_overlap=30)
     chunked_docs = splitter.split_documents(docs)
@@ -55,19 +65,39 @@ def build_retriever(docs: List, embedding_model: str, k: int):
     return db.as_retriever(search_type="similarity", search_kwargs={"k": k})
 
 
-def build_llm(model_name: str):
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-    )
+def resolve_quantization_mode(force_4bit: bool) -> Tuple[bool, str]:
+    has_cuda = torch.cuda.is_available()
+    has_bitsandbytes = importlib.util.find_spec("bitsandbytes") is not None
 
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        quantization_config=bnb_config,
-        device_map="auto",
-    )
+    if force_4bit and not has_cuda:
+        raise RuntimeError("--force-4bit requires a CUDA-enabled GPU.")
+
+    if force_4bit and not has_bitsandbytes:
+        raise RuntimeError("--force-4bit requires bitsandbytes to be installed.")
+
+    if has_cuda and has_bitsandbytes:
+        return True, "Loading 4-bit quantized LLM with bitsandbytes."
+
+    if has_cuda and not has_bitsandbytes:
+        return False, "CUDA is available, but bitsandbytes is not installed. Loading full-precision LLM."
+
+    return False, "CUDA is unavailable. Loading full-precision LLM."
+
+
+def build_llm(model_name: str, use_4bit: bool):
+    model_kwargs = {"device_map": "auto"}
+
+    if use_4bit:
+        model_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+    elif torch.cuda.is_available():
+        model_kwargs["torch_dtype"] = torch.float16
+
+    model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
     tokenizer = AutoTokenizer.from_pretrained(model_name)
 
     generation_pipeline = pipeline(
@@ -118,15 +148,25 @@ def main() -> None:
     )
     parser.add_argument(
         "--llm-model",
-        default="HuggingFaceH4/zephyr-7b-beta",
+        default="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
         help="Causal LM model on Hugging Face Hub",
+    )
+    parser.add_argument(
+        "--force-4bit",
+        action="store_true",
+        help="Require 4-bit quantization with bitsandbytes and fail if unsupported.",
+    )
+    parser.add_argument(
+        "--github-token",
+        help="GitHub personal access token. Falls back to GITHUB_PERSONAL_TOKEN or GITHUB_PERSONAL_ACCESS_TOKEN.",
     )
     args = parser.parse_args()
 
-    github_token = os.getenv("GITHUB_PERSONAL_TOKEN")
+    github_token = get_github_token(args.github_token)
     if not github_token:
         raise ValueError(
-            "Please set GITHUB_PERSONAL_TOKEN environment variable before running this script."
+            "Please provide a GitHub token with --github-token, "
+            "GITHUB_PERSONAL_TOKEN, or GITHUB_PERSONAL_ACCESS_TOKEN before running this script."
         )
 
     print(f"[1/5] Loading issues from {args.repo} (state={args.issue_state})...")
@@ -136,8 +176,9 @@ def main() -> None:
     print("[2/5] Building retriever...")
     retriever = build_retriever(docs, args.embedding_model, args.retrieval_k)
 
-    print(f"[3/5] Loading quantized LLM: {args.llm_model} ...")
-    llm = build_llm(args.llm_model)
+    use_4bit, llm_load_message = resolve_quantization_mode(args.force_4bit)
+    print(f"[3/5] {llm_load_message} ({args.llm_model})")
+    llm = build_llm(args.llm_model, use_4bit)
 
     print("[4/5] Creating chains...")
     prompt = PromptTemplate(
