@@ -126,7 +126,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--issue-state",
-        default="all",
+        default="open",
         choices=["open", "closed", "all"],
         help="Which issues to load",
     )
